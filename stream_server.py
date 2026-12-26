@@ -1,0 +1,693 @@
+import json
+import threading
+import time
+from pathlib import Path
+
+import cv2
+import numpy as np
+from fastapi import FastAPI
+from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
+from pydantic import BaseModel
+from ultralytics import YOLO
+
+FRAME_WIDTH = 2048
+FRAME_HEIGHT = 1536
+STREAM_WIDTH = 1024
+STREAM_HEIGHT = 768
+TARGET_FPS = 30
+DEVICE_INDEX = 0
+
+CONFIG_PATH = Path(__file__).parent / "roi_config.json"
+MODEL_DIR = Path(__file__).parent / "model" / "content" / "runs" / "shrimp_v1" / "weights" / "best_openvino_model"
+DATASET_IMG_DIR = Path(__file__).parent / "dataset" / "images"
+DATASET_LBL_DIR = Path(__file__).parent / "dataset" / "labels"
+DATASET_IMG_DIR.mkdir(parents=True, exist_ok=True)
+DATASET_LBL_DIR.mkdir(parents=True, exist_ok=True)
+classes_file = Path(__file__).parent / "dataset" / "classes.txt"
+if not classes_file.exists():
+    classes_file.write_text("shrimp\n", encoding="utf-8")
+
+DEFAULT_CONFIG = {
+    "tank_polygon": [
+        [240, 420],
+        [1800, 420],
+        [1820, 1400],
+        [220, 1400],
+    ],
+    "filter_box": [620, 60, 1020, 320],
+    "hsv_s_min": 80,
+    "hsv_v_min": 50,
+    "min_area": 20,
+    "lab_a_min": 142,
+    "top_hat_min": 18,
+    "show_mask": False,
+    "detector_mode": "yolo",
+    "yolo_conf": 0.35,
+    "max_area": 4500,
+    "flow_warn_threshold": 4.0,
+}
+
+
+def load_config() -> dict:
+    if CONFIG_PATH.exists():
+        try:
+            data = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+            return {**DEFAULT_CONFIG, **data}
+        except Exception:
+            pass
+    return dict(DEFAULT_CONFIG)
+
+
+def save_config(cfg: dict) -> None:
+    CONFIG_PATH.write_text(
+        json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8"
+    )
+
+
+class ConfigUpdate(BaseModel):
+    tank_polygon: list[list[int]] | None = None
+    filter_box: list[int] | None = None
+    hsv_s_min: int | None = None
+    hsv_v_min: int | None = None
+    min_area: int | None = None
+    max_area: int | None = None
+    flow_warn_threshold: float | None = None
+    lab_a_min: int | None = None
+    top_hat_min: int | None = None
+    show_mask: bool | None = None
+    detector_mode: str | None = None
+    yolo_conf: float | None = None
+
+
+class VisionMonitor:
+    def __init__(self, src: int = 0) -> None:
+        self.cap = cv2.VideoCapture(src, cv2.CAP_V4L2)
+        self.cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG"))
+        self.cap.set(cv2.CAP_PROP_FRAME_WIDTH, FRAME_WIDTH)
+        self.cap.set(cv2.CAP_PROP_FRAME_HEIGHT, FRAME_HEIGHT)
+        self.cap.set(cv2.CAP_PROP_FPS, TARGET_FPS)
+        self.cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+
+        if not self.cap.isOpened():
+            raise RuntimeError(f"카메라(/dev/video{src})를 열 수 없습니다.")
+
+        self.cfg = load_config()
+        self.lock = threading.Lock()
+        self.raw_frame: np.ndarray | None = None
+        self.latest_jpeg: bytes | None = None
+        self.latest_yolo_lines: list[str] = []
+        self.fps = 0.0
+        self.running = True
+
+        self.prev_tank_gray: np.ndarray | None = None
+        self.prev_filter_gray: np.ndarray | None = None
+        self.activity_ema = 0.0
+        self.flow_ema = 0.0
+        self.mask_cache_key: str = ""
+        self.tank_mask: np.ndarray | None = None
+
+        self.metrics = {
+            "shrimp_count": 0,
+            "activity_score": 0.0,
+            "filter_flow_score": 0.0,
+            "filter_status": "INIT",
+            "fps": 0.0,
+            "resolution": f"{FRAME_WIDTH}x{FRAME_HEIGHT}",
+            "updated_at": time.time(),
+        }
+
+        self.kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
+        self.tophat_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (27, 27))
+        self.yolo_model = YOLO(str(MODEL_DIR), task="detect") if MODEL_DIR.exists() else None
+        self.frame_idx = 0
+        self.cached_yolo_boxes = []
+        self.thread = threading.Thread(target=self._loop, daemon=True)
+        self.thread.start()
+
+    def _get_tank_mask(self, h: int, w: int) -> np.ndarray:
+        poly = self.cfg["tank_polygon"]
+        key = f"{w}x{h}:{poly}"
+        if self.tank_mask is None or self.mask_cache_key != key:
+            mask = np.zeros((h, w), dtype=np.uint8)
+            if len(poly) >= 3:
+                pts = np.array(poly, dtype=np.int32).reshape((-1, 1, 2))
+                cv2.fillPoly(mask, [pts], 255)
+            else:
+                mask[:, :] = 255
+            self.tank_mask = mask
+            self.mask_cache_key = key
+        return self.tank_mask
+
+    def _analyze_and_draw(self, frame: np.ndarray) -> np.ndarray:
+        h, w = frame.shape[:2]
+        cfg = self.cfg
+        mask_roi = self._get_tank_mask(h, w)
+
+        self.frame_idx += 1
+        use_yolo = (cfg.get("detector_mode", "yolo") == "yolo") and (self.yolo_model is not None)
+        if use_yolo:
+            if self.frame_idx % 3 == 1 or not self.cached_yolo_boxes:
+                conf_th = float(cfg.get("yolo_conf", 0.35))
+                preds = self.yolo_model.predict(frame, imgsz=1024, conf=conf_th, verbose=False)
+                poly_np = np.array(cfg["tank_polygon"], dtype=np.int32) if len(cfg["tank_polygon"]) >= 3 else None
+                new_boxes = []
+                if preds and preds[0].boxes is not None:
+                    for box in preds[0].boxes:
+                        x1, y1, x2, y2 = [int(v) for v in box.xyxy[0].tolist()]
+                        conf = float(box.conf[0].item())
+                        cx, cy = (x1 + x2) // 2, (y1 + y2) // 2
+                        if poly_np is not None and cv2.pointPolygonTest(poly_np, (cx, cy), False) < 0:
+                            continue
+                        new_boxes.append((x1, y1, max(1, x2 - x1), max(1, y2 - y1), conf))
+                self.cached_yolo_boxes = new_boxes
+            red_mask = np.zeros((h, w), dtype=np.uint8)
+            shrimp_boxes = self.cached_yolo_boxes
+        else:
+                # 1. 체리새우 탐지 (HSV + CIE LAB a-채널 Red-Green 대립축 결합 + ROI Mask)
+            hsv = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
+            s_min = int(cfg["hsv_s_min"])
+            v_min = int(cfg["hsv_v_min"])
+            red1 = cv2.inRange(hsv, (0, s_min, v_min), (14, 255, 255))
+            red2 = cv2.inRange(hsv, (162, s_min, v_min), (180, 255, 255))
+            hsv_red = cv2.bitwise_or(red1, red2)
+
+            lab = cv2.cvtColor(frame, cv2.COLOR_BGR2LAB)
+            _, a_ch, _ = cv2.split(lab)
+            lab_a_min = int(cfg.get("lab_a_min", 142))
+            _, lab_red = cv2.threshold(a_ch, lab_a_min, 255, cv2.THRESH_BINARY)
+
+            # 국소 배경 대비(Top-Hat): 주변 수초/돌보다 붉게 튀어나온 작은 개체(발색 빠진 새우) 추출
+            a_tophat = cv2.morphologyEx(a_ch, cv2.MORPH_TOPHAT, self.tophat_kernel)
+            top_hat_min = int(cfg.get("top_hat_min", 18))
+            _, tophat_red = cv2.threshold(a_tophat, top_hat_min, 255, cv2.THRESH_BINARY)
+            # 완전히 어두운 바닥 그림자(V < 35) 노이즈는 제외
+            _, v_valid = cv2.threshold(hsv[:, :, 2], 35, 255, cv2.THRESH_BINARY)
+            tophat_red = cv2.bitwise_and(tophat_red, v_valid)
+
+            # HSV + 전역 LAB + 국소 Top-Hat 통합
+            red_mask = cv2.bitwise_or(hsv_red, lab_red)
+            red_mask = cv2.bitwise_or(red_mask, tophat_red)
+            red_mask = cv2.bitwise_and(red_mask, mask_roi)
+            red_mask = cv2.morphologyEx(red_mask, cv2.MORPH_OPEN, self.kernel, iterations=1)
+            red_mask = cv2.morphologyEx(red_mask, cv2.MORPH_CLOSE, self.kernel, iterations=2)
+
+            contours, _ = cv2.findContours(red_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+            min_area = int(cfg["min_area"])
+            max_area = int(cfg["max_area"])
+
+            shrimp_boxes = []
+            for cnt in contours:
+                area = cv2.contourArea(cnt)
+                if min_area <= area <= max_area:
+                    x, y, bw, bh = cv2.boundingRect(cnt)
+                    shrimp_boxes.append((x, y, bw, bh, area))
+
+        # 2. 어항 내부 활동량 계산 (프레임 차분 기반)
+        gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+        tank_gray = cv2.bitwise_and(gray, mask_roi)
+        if self.prev_tank_gray is not None and self.prev_tank_gray.shape == tank_gray.shape:
+            diff_tank = cv2.absdiff(tank_gray, self.prev_tank_gray)
+            _, motion_mask = cv2.threshold(diff_tank, 18, 255, cv2.THRESH_BINARY)
+            roi_pixels = max(1, int(cv2.countNonZero(mask_roi)))
+            motion_ratio = (cv2.countNonZero(motion_mask) / roi_pixels) * 10000.0
+            self.activity_ema = 0.85 * self.activity_ema + 0.15 * min(100.0, motion_ratio * 2.5)
+        self.prev_tank_gray = tank_gray
+
+        # 3. 여과기 출수구 유동량 계산
+        fx1, fy1, fx2, fy2 = [int(v) for v in cfg["filter_box"]]
+        fx1, fx2 = max(0, min(w - 1, min(fx1, fx2))), max(1, min(w, max(fx1, fx2)))
+        fy1, fy2 = max(0, min(h - 1, min(fy1, fy2))), max(1, min(h, max(fy1, fy2)))
+        filter_crop = gray[fy1:fy2, fx1:fx2]
+
+        if self.prev_filter_gray is not None and self.prev_filter_gray.shape == filter_crop.shape:
+            diff_filter = cv2.absdiff(filter_crop, self.prev_filter_gray)
+            flow_raw = float(np.mean(diff_filter))
+            self.flow_ema = 0.80 * self.flow_ema + 0.20 * flow_raw
+        self.prev_filter_gray = filter_crop.copy()
+
+        warn_th = float(cfg["flow_warn_threshold"])
+        if self.flow_ema < max(1.0, warn_th * 0.35):
+            filter_status = "STOPPED"
+            filter_color = (0, 80, 255)
+        elif self.flow_ema < warn_th:
+            filter_status = "WEAK"
+            filter_color = (0, 200, 255)
+        else:
+            filter_status = "NORMAL"
+            filter_color = (50, 220, 120)
+
+        # 4. 시각화 오버레이
+        if cfg.get("show_mask", False):
+            out = cv2.cvtColor(red_mask, cv2.COLOR_GRAY2BGR)
+        else:
+            out = frame.copy()
+        poly = cfg["tank_polygon"]
+        if len(poly) >= 3:
+            pts = np.array(poly, dtype=np.int32).reshape((-1, 1, 2))
+            cv2.polylines(out, [pts], True, (45, 212, 191), 3)
+
+        cv2.rectangle(out, (fx1, fy1), (fx2, fy2), filter_color, 3)
+        cv2.putText(
+            out,
+            f"FILTER: {filter_status} ({self.flow_ema:.1f})",
+            (fx1, max(30, fy1 - 12)),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.9,
+            filter_color,
+            2,
+            cv2.LINE_AA,
+        )
+
+        for idx, (x, y, bw, bh, score) in enumerate(shrimp_boxes, start=1):
+            bc = (45, 212, 191) if use_yolo else (0, 120, 255)
+            cv2.rectangle(out, (x, y), (x + bw, y + bh), bc, 3)
+            cv2.putText(
+                out,
+                f"#{idx} {score:.2f}" if use_yolo else f"#{idx}",
+                (x, max(24, y - 8)),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.7,
+                bc,
+                2,
+                cv2.LINE_AA,
+            )
+
+        cv2.rectangle(out, (16, 16), (690, 118), (13, 17, 23), -1)
+        cv2.putText(
+            out,
+            f"SHRIMP: {len(shrimp_boxes)} | ACTIVITY: {self.activity_ema:.1f} | {self.fps:.1f} FPS",
+            (30, 56),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.85,
+            (45, 212, 191),
+            2,
+            cv2.LINE_AA,
+        )
+        cv2.putText(
+            out,
+            f"FILTER FLOW: {self.flow_ema:.1f} [{filter_status}]",
+            (30, 98),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.8,
+            filter_color,
+            2,
+            cv2.LINE_AA,
+        )
+
+        yolo_lines = []
+        for (x, y, bw, bh, _) in shrimp_boxes:
+            cx = (x + bw / 2.0) / w
+            cy = (y + bh / 2.0) / h
+            nw = bw / w
+            nh = bh / h
+            yolo_lines.append(f"0 {cx:.6f} {cy:.6f} {nw:.6f} {nh:.6f}")
+
+        with self.lock:
+            self.raw_frame = frame.copy()
+            self.latest_yolo_lines = yolo_lines
+
+        self.metrics = {
+            "shrimp_count": len(shrimp_boxes),
+            "activity_score": round(self.activity_ema, 2),
+            "filter_flow_score": round(self.flow_ema, 2),
+            "filter_status": filter_status,
+            "fps": round(self.fps, 1),
+            "resolution": f"{w}x{h}",
+            "updated_at": time.time(),
+        }
+        return out
+
+    def _loop(self) -> None:
+        prev_t = time.time()
+        count = 0
+        encode_params = [int(cv2.IMWRITE_JPEG_QUALITY), 80]
+
+        while self.running:
+            ok, img = self.cap.read()
+            if not ok:
+                time.sleep(0.05)
+                continue
+
+            count += 1
+            now = time.time()
+            if now - prev_t >= 1.0:
+                self.fps = count / (now - prev_t)
+                count = 0
+                prev_t = now
+
+            annotated = self._analyze_and_draw(img)
+            stream_img = cv2.resize(
+                annotated, (STREAM_WIDTH, STREAM_HEIGHT), interpolation=cv2.INTER_AREA
+            )
+            ok_enc, buf = cv2.imencode(".jpg", stream_img, encode_params)
+            if ok_enc:
+                with self.lock:
+                    self.latest_jpeg = buf.tobytes()
+
+    def get_jpeg(self) -> bytes | None:
+        with self.lock:
+            return self.latest_jpeg
+
+    def capture_sample(self) -> dict:
+        with self.lock:
+            if self.raw_frame is None:
+                return {"ok": False, "error": "no frame"}
+            img = self.raw_frame.copy()
+            lines = list(self.latest_yolo_lines)
+
+        ts = time.strftime("%Y%m%d_%H%M%S")
+        ms = int((time.time() % 1) * 1000)
+        stem = f"shrimp_{ts}_{ms:03d}"
+        img_path = DATASET_IMG_DIR / f"{stem}.jpg"
+        lbl_path = DATASET_LBL_DIR / f"{stem}.txt"
+
+        cv2.imwrite(str(img_path), img, [int(cv2.IMWRITE_JPEG_QUALITY), 95])
+        lbl_path.write_text("\n".join(lines) + ("\n" if lines else ""), encoding="utf-8")
+        total = len(list(DATASET_IMG_DIR.glob("*.jpg")))
+        return {"ok": True, "file": stem, "boxes": len(lines), "total": total}
+
+    def release(self) -> None:
+        self.running = False
+        self.thread.join(timeout=1.5)
+        self.cap.release()
+
+
+app = FastAPI(title="Fish Tank Vision Monitor")
+monitor: VisionMonitor | None = None
+
+
+@app.on_event("startup")
+def startup_event() -> None:
+    global monitor
+    monitor = VisionMonitor(DEVICE_INDEX)
+
+
+@app.on_event("shutdown")
+def shutdown_event() -> None:
+    if monitor is not None:
+        monitor.release()
+
+
+@app.get("/api/status")
+def get_status() -> JSONResponse:
+    if monitor is None:
+        return JSONResponse({"error": "initializing"}, status_code=503)
+    total = len(list(DATASET_IMG_DIR.glob("*.jpg")))
+    return JSONResponse({**monitor.metrics, "dataset_count": total, "config": monitor.cfg})
+
+
+@app.post("/api/capture")
+def capture_dataset() -> JSONResponse:
+    if monitor is None:
+        return JSONResponse({"error": "initializing"}, status_code=503)
+    return JSONResponse(monitor.capture_sample())
+
+
+@app.post("/api/config")
+def update_config(payload: ConfigUpdate) -> JSONResponse:
+    if monitor is None:
+        return JSONResponse({"error": "initializing"}, status_code=503)
+    updates = {k: v for k, v in payload.model_dump().items() if v is not None}
+    monitor.cfg.update(updates)
+    monitor.mask_cache_key = ""
+    save_config(monitor.cfg)
+    return JSONResponse({"ok": True, "config": monitor.cfg})
+
+
+@app.get("/video")
+def video_feed() -> StreamingResponse:
+    def generator():
+        while True:
+            if monitor is None:
+                time.sleep(0.1)
+                continue
+            jpg = monitor.get_jpeg()
+            if jpg is None:
+                time.sleep(0.03)
+                continue
+            yield (
+                b"--frame\r\n"
+                b"Content-Type: image/jpeg\r\n\r\n" + jpg + b"\r\n"
+            )
+            time.sleep(0.03)
+
+    return StreamingResponse(
+        generator(),
+        media_type="multipart/x-mixed-replace; boundary=frame",
+    )
+
+
+@app.get("/", response_class=HTMLResponse)
+def index() -> str:
+    return f"""<!doctype html>
+<html lang="ko">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Fish Tank Vision Monitor</title>
+  <style>
+    * {{ box-sizing: border-box; }}
+    body {{ margin: 0; background: #0d1117; color: #e6edf3; font-family: system-ui, sans-serif; padding: 16px; }}
+    .wrap {{ max-width: 1200px; margin: 0 auto; display: grid; grid-template-columns: minmax(0, 1fr) 300px; gap: 16px; }}
+    @media (max-width: 960px) {{ .wrap {{ grid-template-columns: 1fr; }} }}
+    .viewer {{ border: 1px solid #30363d; border-radius: 12px; overflow: hidden; background: #000; position: relative; }}
+    .viewer img {{ display: block; width: 100%; height: auto; cursor: crosshair; }}
+    .panel {{ background: #161b22; border: 1px solid #30363d; border-radius: 12px; padding: 16px; display: flex; flex-direction: column; gap: 14px; font-size: 13px; }}
+    h1 {{ font-size: 1rem; margin: 0 0 12px; color: #2dd4bf; font-family: monospace; }}
+    .stat-grid {{ display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }}
+    .stat {{ background: #0d1117; border: 1px solid #30363d; border-radius: 8px; padding: 10px; }}
+    .stat .label {{ font-size: 11px; color: #8b949e; }}
+    .stat .val {{ font-size: 18px; font-weight: 700; color: #2dd4bf; margin-top: 2px; font-family: monospace; }}
+    button {{ background: #21262d; color: #e6edf3; border: 1px solid #30363d; border-radius: 8px; padding: 8px 10px; cursor: pointer; font-size: 12px; }}
+    button.active {{ background: #0f766e; border-color: #2dd4bf; color: #fff; }}
+    button.primary {{ background: #2dd4bf; color: #0d1117; font-weight: 600; border: 0; }}
+    label {{ display: flex; flex-direction: column; gap: 4px; color: #8b949e; font-size: 12px; }}
+    .hint {{ font-size: 11px; color: #8b949e; line-height: 1.45; background: #0d1117; padding: 8px 10px; border-radius: 8px; border: 1px solid #30363d; }}
+  </style>
+</head>
+<body>
+  <div style="max-width:1200px;margin:0 auto;">
+    <h1>ODROID-H3 // Fish Tank Vision AI (Shrimp &amp; Filter Monitor)</h1>
+  </div>
+  <div class="wrap">
+    <div class="viewer">
+      <img id="stream" src="/video" alt="Fish Tank Stream" draggable="false" />
+      <svg id="roi-overlay" viewBox="0 0 2048 1536" style="position:absolute;inset:0;width:100%;height:100%;pointer-events:none;"></svg>
+    </div>
+    <div class="panel">
+      <div class="stat-grid">
+        <div class="stat"><div class="label">탐지 새우</div><div class="val" id="m-shrimp">-</div></div>
+        <div class="stat"><div class="label">활동량</div><div class="val" id="m-act">-</div></div>
+        <div class="stat"><div class="label">출수 유동</div><div class="val" id="m-flow">-</div></div>
+        <div class="stat"><div class="label">여과기</div><div class="val" id="m-fstat">-</div></div>
+      </div>
+
+      <div style="display:flex;flex-direction:column;gap:6px;">
+        <strong style="font-size:12px;">ROI 영역 클릭 지정</strong>
+        <div style="display:flex;gap:6px;">
+          <button id="btn-tank" onclick="setMode('tank')">어항 ROI 찍기</button>
+          <button id="btn-filter" onclick="setMode('filter')">여과기 2점 찍기</button>
+        </div>
+        <div class="hint" id="hint">버튼을 누른 뒤 왼쪽 화면을 클릭해 영역을 지정하세요.</div>
+        <div style="display:flex;gap:6px;">
+          <button class="primary" style="flex:1;" onclick="saveRoi()">ROI 저장</button>
+          <button onclick="resetClicks()">취소</button>
+        </div>
+      </div>
+
+      <div style="display:flex;flex-direction:column;gap:8px;border-top:1px solid #30363d;padding-top:10px;">
+        <strong style="font-size:12px;">탐지 엔진 (YOLO AI vs 색상)</strong>
+        <div style="display:flex;gap:6px;">
+          <button id="btn-mode-yolo" onclick="setDetector('yolo')" style="flex:1;">YOLO AI</button>
+          <button id="btn-mode-color" onclick="setDetector('color')" style="flex:1;">색상 필터</button>
+        </div>
+        <label>YOLO 신뢰도: <span id="v-conf">0.35</span>
+          <input type="range" id="yolo_conf" min="0.15" max="0.85" step="0.05" value="0.35" oninput="syncSliders()" onchange="pushTuning()" />
+        </label>
+        <strong style="font-size:12px;">색상 필터 튜닝</strong>
+        <label>채도 최소 (S min): <span id="v-s">80</span>
+          <input type="range" id="s_min" min="30" max="180" value="80" oninput="syncSliders()" onchange="pushTuning()" />
+        </label>
+        <label>명도 최소 (V min): <span id="v-v">50</span>
+          <input type="range" id="v_min" min="20" max="180" value="50" oninput="syncSliders()" onchange="pushTuning()" />
+        </label>
+        <label>LAB 빨강-초록 민감도 (a min): <span id="v-lab">142</span>
+          <input type="range" id="lab_a_min" min="128" max="175" value="142" oninput="syncSliders()" onchange="pushTuning()" />
+        </label>
+        <label>국소 대비 (Top-Hat min): <span id="v-th">18</span>
+          <input type="range" id="top_hat_min" min="8" max="45" value="18" oninput="syncSliders()" onchange="pushTuning()" />
+        </label>
+        <label>최소 면적 (px): <span id="v-a">20</span>
+          <input type="range" id="min_area" min="5" max="150" value="20" oninput="syncSliders()" onchange="pushTuning()" />
+        </label>
+        <button id="btn-mask" onclick="toggleMask()">마스크 디버그 보기: OFF</button>
+      </div>
+
+      <div style="display:flex;flex-direction:column;gap:6px;border-top:1px solid #30363d;padding-top:10px;">
+        <div style="display:flex;justify-content:space-between;align-items:center;">
+          <strong style="font-size:12px;">YOLO 데이터셋 수집</strong>
+          <span style="font-size:11px;color:#2dd4bf;font-family:monospace;">누적: <span id="ds-count">0</span>장</span>
+        </div>
+        <button class="primary" onclick="captureSample()">현재 프레임 + 라벨 저장 (단축키 S)</button>
+        <div class="hint" id="ds-hint">잘 잡힌 순간에 버튼이나 키보드 S를 누르세요.</div>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    const W = {FRAME_WIDTH}, H = {FRAME_HEIGHT};
+    let mode = null;
+    let pts = [];
+    let tunedInit = false;
+
+    function drawOverlay() {{
+      const svg = document.getElementById('roi-overlay');
+      if (!pts.length) {{ svg.innerHTML = ''; return; }}
+      let html = '';
+      if (mode === 'tank' && pts.length >= 2) {{
+        const pStr = pts.map(p => p.join(',')).join(' ');
+        html += `<polyline points="${{pStr}}" fill="rgba(250,204,21,0.15)" stroke="#facc15" stroke-width="6" />`;
+      }}
+      pts.forEach((p, i) => {{
+        html += `<circle cx="${{p[0]}}" cy="${{p[1]}}" r="14" fill="#facc15" stroke="#0d1117" stroke-width="4" />`;
+        html += `<text x="${{p[0] + 18}}" y="${{p[1] + 8}}" fill="#facc15" font-size="34" font-weight="bold">${{i + 1}}</text>`;
+      }});
+      svg.innerHTML = html;
+    }}
+
+    function setMode(m) {{
+      mode = m;
+      pts = [];
+      drawOverlay();
+      document.getElementById('btn-tank').classList.toggle('active', m === 'tank');
+      document.getElementById('btn-filter').classList.toggle('active', m === 'filter');
+      document.getElementById('hint').textContent = m === 'tank'
+        ? '어항 내부 꼭짓점(유리벽 반사 제외)을 4~6개 클릭한 뒤 [ROI 저장]을 누르세요.'
+        : '여과기 출수구 좌상단, 우하단 2점을 클릭하면 자동 저장됩니다.';
+    }}
+
+    function resetClicks() {{
+      mode = null; pts = [];
+      drawOverlay();
+      document.getElementById('btn-tank').classList.remove('active');
+      document.getElementById('btn-filter').classList.remove('active');
+    }}
+
+    document.getElementById('stream').addEventListener('pointerdown', async (e) => {{
+      if (!mode) return;
+      e.preventDefault();
+      const rect = e.target.getBoundingClientRect();
+      const x = Math.round((e.clientX - rect.left) * W / rect.width);
+      const y = Math.round((e.clientY - rect.top) * H / rect.height);
+      pts.push([x, y]);
+      drawOverlay();
+
+      if (mode === 'filter' && pts.length === 2) {{
+        const res = await fetch('/api/config', {{
+          method: 'POST',
+          headers: {{ 'Content-Type': 'application/json' }},
+          body: JSON.stringify({{ filter_box: [pts[0][0], pts[0][1], pts[1][0], pts[1][1]] }})
+        }});
+        document.getElementById('hint').textContent = res.ok ? '여과기 ROI 저장 완료!' : '저장 실패: ' + res.status;
+        resetClicks();
+      }} else {{
+        document.getElementById('hint').textContent = `선택된 점: ${{pts.length}}개 (계속 찍거나 [ROI 저장] 클릭)`;
+      }}
+    }});
+
+    async function saveRoi() {{
+      if (mode === 'tank' && pts.length >= 3) {{
+        const res = await fetch('/api/config', {{
+          method: 'POST',
+          headers: {{ 'Content-Type': 'application/json' }},
+          body: JSON.stringify({{ tank_polygon: pts }})
+        }});
+        document.getElementById('hint').textContent = res.ok ? `어항 ROI 저장 완료! (${{pts.length}}개 점)` : '저장 실패: ' + res.status;
+        resetClicks();
+      }} else {{
+        document.getElementById('hint').textContent = '먼저 [어항 ROI 찍기]를 누르고 최소 3개 이상 점을 찍어주세요.';
+      }}
+    }}
+
+    let showMask = false;
+    let detectorMode = 'yolo';
+    function syncSliders() {{
+      document.getElementById('v-s').textContent = document.getElementById('s_min').value;
+      document.getElementById('v-v').textContent = document.getElementById('v_min').value;
+      document.getElementById('v-lab').textContent = document.getElementById('lab_a_min').value;
+      document.getElementById('v-th').textContent = document.getElementById('top_hat_min').value;
+      document.getElementById('v-a').textContent = document.getElementById('min_area').value;
+      document.getElementById('v-conf').textContent = document.getElementById('yolo_conf').value;
+    }}
+
+    async function pushTuning() {{
+      await fetch('/api/config', {{
+        method: 'POST',
+        headers: {{ 'Content-Type': 'application/json' }},
+        body: JSON.stringify({{
+          hsv_s_min: Number(document.getElementById('s_min').value),
+          hsv_v_min: Number(document.getElementById('v_min').value),
+          lab_a_min: Number(document.getElementById('lab_a_min').value),
+          top_hat_min: Number(document.getElementById('top_hat_min').value),
+          min_area: Number(document.getElementById('min_area').value),
+          show_mask: showMask,
+          detector_mode: detectorMode,
+          yolo_conf: Number(document.getElementById('yolo_conf').value),
+        }})
+      }});
+    }}
+
+    function setDetector(m) {{ detectorMode = m; document.getElementById('btn-mode-yolo').classList.toggle('active', m==='yolo'); document.getElementById('btn-mode-color').classList.toggle('active', m==='color'); pushTuning(); }}
+    function toggleMask() {{
+      showMask = !showMask;
+      const btn = document.getElementById('btn-mask');
+      btn.classList.toggle('active', showMask);
+      btn.textContent = '마스크 디버그 보기: ' + (showMask ? 'ON' : 'OFF');
+      pushTuning();
+    }}
+
+    async function poll() {{
+      try {{
+        const res = await fetch('/api/status');
+        const d = await res.json();
+        document.getElementById('m-shrimp').textContent = d.shrimp_count + ' 마리';
+        document.getElementById('m-act').textContent = d.activity_score;
+        document.getElementById('m-flow').textContent = d.filter_flow_score;
+        document.getElementById('m-fstat').textContent = d.filter_status;
+        if (d.dataset_count !== undefined) document.getElementById('ds-count').textContent = d.dataset_count;
+        if (!tunedInit && d.config) {{
+          document.getElementById('s_min').value = d.config.hsv_s_min;
+          document.getElementById('v_min').value = d.config.hsv_v_min;
+          document.getElementById('lab_a_min').value = d.config.lab_a_min ?? 142;
+          document.getElementById('top_hat_min').value = d.config.top_hat_min ?? 18;
+          document.getElementById('min_area').value = d.config.min_area;
+          showMask = Boolean(d.config.show_mask); detectorMode = d.config.detector_mode || 'yolo'; document.getElementById('yolo_conf').value = d.config.yolo_conf ?? 0.35; document.getElementById('btn-mode-yolo').classList.toggle('active', detectorMode==='yolo'); document.getElementById('btn-mode-color').classList.toggle('active', detectorMode==='color');
+          const mBtn = document.getElementById('btn-mask');
+          mBtn.classList.toggle('active', showMask);
+          mBtn.textContent = '마스크 디버그 보기: ' + (showMask ? 'ON' : 'OFF');
+          syncSliders();
+          tunedInit = true;
+        }}
+      }} catch {{}}
+    }}
+    async function captureSample() {{
+      const res = await fetch('/api/capture', {{ method: 'POST' }});
+      const d = await res.json();
+      if (d.ok) {{
+        document.getElementById('ds-count').textContent = d.total;
+        document.getElementById('ds-hint').textContent = `저장 완료: ${{d.file}} (박스 ${{d.boxes}}개)`;
+      }}
+    }}
+
+    window.addEventListener('keydown', (e) => {{
+      if (e.key.toLowerCase() === 's' && !e.repeat) {{
+        e.preventDefault();
+        captureSample();
+      }}
+    }});
+
+    setInterval(poll, 1000);
+    poll();
+  </script>
+</body>
+</html>"""

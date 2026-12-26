@@ -1,0 +1,37 @@
+name: Deploy to ODROID-H3
+
+on:
+  push:
+    branches: ["main"]
+  workflow_dispatch:
+
+concurrency:
+  group: deploy-odroid-h3
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    runs-on: [self-hosted, linux, x64, odroid-h3]
+    steps:
+      - name: Pull latest code on ODROID-H3
+        run: |
+          cd /home/smk/fish-vision
+          git fetch origin main
+          git reset --hard origin/main
+
+      - name: Syntax check
+        run: |
+          cd /home/smk/fish-vision
+          /home/smk/fish-vision/venv/bin/python -m py_compile stream_server.py
+
+      - name: Restart fish-vision user service
+        run: |
+          export XDG_RUNTIME_DIR="/run/user/$(id -u)"
+          systemctl --user restart fish-vision.service
+          sleep 3
+          systemctl --user is-active fish-vision.service
+
+      - name: Health check
+        run: |
+          curl -fsS --retry 5 --retry-delay 2 http://127.0.0.1:8000/api/status | head -c 300
+          echo ""
