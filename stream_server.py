@@ -1,7 +1,10 @@
 import json
+import os
 import threading
 import time
 from pathlib import Path
+
+os.environ.setdefault("OPENCV_FFMPEG_CAPTURE_OPTIONS", "rtsp_transport;tcp")
 
 import cv2
 import numpy as np
@@ -45,6 +48,7 @@ DEFAULT_CONFIG = {
     "yolo_conf": 0.35,
     "max_area": 4500,
     "flow_warn_threshold": 4.0,
+    "camera_source": str(DEVICE_INDEX),
 }
 
 
@@ -77,21 +81,22 @@ class ConfigUpdate(BaseModel):
     show_mask: bool | None = None
     detector_mode: str | None = None
     yolo_conf: float | None = None
+    camera_source: str | None = None
 
 
 class VisionMonitor:
-    def __init__(self, src: int = 0) -> None:
-        self.cap = cv2.VideoCapture(src, cv2.CAP_V4L2)
-        self.cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG"))
-        self.cap.set(cv2.CAP_PROP_FRAME_WIDTH, FRAME_WIDTH)
-        self.cap.set(cv2.CAP_PROP_FRAME_HEIGHT, FRAME_HEIGHT)
-        self.cap.set(cv2.CAP_PROP_FPS, TARGET_FPS)
-        self.cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
-
-        if not self.cap.isOpened():
-            raise RuntimeError(f"카메라(/dev/video{src})를 열 수 없습니다.")
-
+    def __init__(self, src: int | str | None = None) -> None:
         self.cfg = load_config()
+        default_src = DEVICE_INDEX if src is None else src
+        initial_source = str(self.cfg.get("camera_source", default_src)).strip() or str(DEVICE_INDEX)
+
+        self.cap_lock = threading.Lock()
+        self.cap: cv2.VideoCapture | None = None
+        self.active_source = ""
+        self.pending_source: str | None = initial_source
+        self.camera_status = "CONNECTING"
+        self.camera_error = ""
+
         self.lock = threading.Lock()
         self.raw_frame: np.ndarray | None = None
         self.latest_jpeg: bytes | None = None
@@ -113,6 +118,9 @@ class VisionMonitor:
             "filter_status": "INIT",
             "fps": 0.0,
             "resolution": f"{FRAME_WIDTH}x{FRAME_HEIGHT}",
+            "camera_source": initial_source,
+            "camera_status": self.camera_status,
+            "camera_error": "",
             "updated_at": time.time(),
         }
 
@@ -123,6 +131,41 @@ class VisionMonitor:
         self.cached_yolo_boxes = []
         self.thread = threading.Thread(target=self._loop, daemon=True)
         self.thread.start()
+
+    def _open_source(self, source: str) -> tuple[cv2.VideoCapture | None, str]:
+        cap: cv2.VideoCapture | None = None
+        try:
+            if source.isdigit():
+                cap = cv2.VideoCapture(int(source), cv2.CAP_V4L2)
+                cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG"))
+                cap.set(cv2.CAP_PROP_FRAME_WIDTH, FRAME_WIDTH)
+                cap.set(cv2.CAP_PROP_FRAME_HEIGHT, FRAME_HEIGHT)
+                cap.set(cv2.CAP_PROP_FPS, TARGET_FPS)
+                cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+            else:
+                cap = cv2.VideoCapture(source, cv2.CAP_FFMPEG)
+                cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+
+            if cap is not None and cap.isOpened():
+                return cap, ""
+        except Exception as exc:
+            if cap is not None:
+                cap.release()
+            return None, f"카메라({source}) 연결 오류: {exc}"
+
+        if cap is not None:
+            cap.release()
+        return None, f"카메라({source})에 연결할 수 없습니다."
+
+    def request_source_switch(self, new_source: str) -> None:
+        normalized = new_source.strip() or str(DEVICE_INDEX)
+        with self.cap_lock:
+            self.pending_source = normalized
+            self.camera_status = "CONNECTING"
+            self.camera_error = ""
+            self.metrics["camera_source"] = normalized
+            self.metrics["camera_status"] = self.camera_status
+            self.metrics["camera_error"] = ""
 
     def _get_tank_mask(self, h: int, w: int) -> np.ndarray:
         poly = self.cfg["tank_polygon"]
@@ -313,6 +356,9 @@ class VisionMonitor:
             "filter_status": filter_status,
             "fps": round(self.fps, 1),
             "resolution": f"{w}x{h}",
+            "camera_source": self.active_source,
+            "camera_status": self.camera_status,
+            "camera_error": self.camera_error,
             "updated_at": time.time(),
         }
         return out
@@ -320,13 +366,84 @@ class VisionMonitor:
     def _loop(self) -> None:
         prev_t = time.time()
         count = 0
+        fail_count = 0
         encode_params = [int(cv2.IMWRITE_JPEG_QUALITY), 80]
 
         while self.running:
+            target: str | None = None
+            with self.cap_lock:
+                if self.pending_source is not None:
+                    target = self.pending_source
+                    self.pending_source = None
+
+            if target is not None:
+                if self.cap is not None:
+                    self.cap.release()
+                    self.cap = None
+                self.active_source = target
+                self.camera_status = "CONNECTING"
+                self.camera_error = ""
+                cap, err = self._open_source(target)
+                self.cap = cap
+                self.prev_tank_gray = None
+                self.prev_filter_gray = None
+                self.mask_cache_key = ""
+                self.cached_yolo_boxes = []
+                fail_count = 0
+                prev_t = time.time()
+                count = 0
+                if cap is not None:
+                    self.camera_status = "CONNECTED"
+                    self.camera_error = ""
+                else:
+                    self.camera_status = "ERROR"
+                    self.camera_error = err
+                self.metrics.update({
+                    "camera_source": self.active_source,
+                    "camera_status": self.camera_status,
+                    "camera_error": self.camera_error,
+                    "updated_at": time.time(),
+                })
+                if cap is None:
+                    time.sleep(1.5)
+                    continue
+
+            if self.cap is None:
+                self.camera_status = "RECONNECTING"
+                self.metrics.update({
+                    "camera_source": self.active_source,
+                    "camera_status": self.camera_status,
+                    "camera_error": self.camera_error,
+                    "updated_at": time.time(),
+                })
+                time.sleep(1.5)
+                if self.active_source:
+                    with self.cap_lock:
+                        if self.pending_source is None:
+                            self.pending_source = self.active_source
+                continue
+
             ok, img = self.cap.read()
             if not ok:
-                time.sleep(0.05)
+                fail_count += 1
+                self.camera_status = "RECONNECTING"
+                self.metrics.update({
+                    "camera_source": self.active_source,
+                    "camera_status": self.camera_status,
+                    "camera_error": self.camera_error or f"프레임 수신 실패 ({fail_count}/10)",
+                    "updated_at": time.time(),
+                })
+                if fail_count >= 10:
+                    fail_count = 0
+                    with self.cap_lock:
+                        if self.pending_source is None and self.active_source:
+                            self.pending_source = self.active_source
+                time.sleep(1.5)
                 continue
+
+            fail_count = 0
+            self.camera_status = "CONNECTED"
+            self.camera_error = ""
 
             count += 1
             now = time.time()
@@ -336,8 +453,10 @@ class VisionMonitor:
                 prev_t = now
 
             annotated = self._analyze_and_draw(img)
+            ah, aw = annotated.shape[:2]
+            stream_h = max(1, int(ah * STREAM_WIDTH / max(1, aw)))
             stream_img = cv2.resize(
-                annotated, (STREAM_WIDTH, STREAM_HEIGHT), interpolation=cv2.INTER_AREA
+                annotated, (STREAM_WIDTH, stream_h), interpolation=cv2.INTER_AREA
             )
             ok_enc, buf = cv2.imencode(".jpg", stream_img, encode_params)
             if ok_enc:
@@ -369,7 +488,9 @@ class VisionMonitor:
     def release(self) -> None:
         self.running = False
         self.thread.join(timeout=1.5)
-        self.cap.release()
+        if self.cap is not None:
+            self.cap.release()
+            self.cap = None
 
 
 app = FastAPI(title="Fish Tank Vision Monitor")
@@ -393,7 +514,14 @@ def get_status() -> JSONResponse:
     if monitor is None:
         return JSONResponse({"error": "initializing"}, status_code=503)
     total = len(list(DATASET_IMG_DIR.glob("*.jpg")))
-    return JSONResponse({**monitor.metrics, "dataset_count": total, "config": monitor.cfg})
+    return JSONResponse({
+        **monitor.metrics,
+        "camera_source": monitor.active_source or str(monitor.cfg.get("camera_source", DEVICE_INDEX)),
+        "camera_status": monitor.camera_status,
+        "camera_error": monitor.camera_error,
+        "dataset_count": total,
+        "config": monitor.cfg,
+    })
 
 
 @app.post("/api/capture")
@@ -408,9 +536,15 @@ def update_config(payload: ConfigUpdate) -> JSONResponse:
     if monitor is None:
         return JSONResponse({"error": "initializing"}, status_code=503)
     updates = {k: v for k, v in payload.model_dump().items() if v is not None}
+    switch_src: str | None = None
+    if "camera_source" in updates:
+        switch_src = str(updates["camera_source"]).strip() or str(DEVICE_INDEX)
+        updates["camera_source"] = switch_src
     monitor.cfg.update(updates)
     monitor.mask_cache_key = ""
     save_config(monitor.cfg)
+    if switch_src is not None:
+        monitor.request_source_switch(switch_src)
     return JSONResponse({"ok": True, "config": monitor.cfg})
 
 
@@ -482,6 +616,18 @@ def index() -> str:
         <div class="stat"><div class="label">여과기</div><div class="val" id="m-fstat">-</div></div>
       </div>
 
+      <div style="display:flex;flex-direction:column;gap:6px;border-top:1px solid #30363d;padding-top:10px;">
+        <div style="display:flex;justify-content:space-between;align-items:center;">
+          <strong style="font-size:12px;">카메라 소스 (USB / 스마트폰 RTSP·HTTP)</strong>
+          <button id="btn-usb-cam" onclick="useUsbCam()" style="padding:4px 8px;font-size:11px;">USB 웹캠 (0)</button>
+        </div>
+        <div style="display:flex;gap:6px;">
+          <input type="text" id="cam-source" placeholder="rtsp://192.168.219.x:8080/h264.sdp 또는 http://.../video" style="flex:1;min-width:0;background:#0d1117;color:#e6edf3;border:1px solid #30363d;border-radius:8px;padding:6px 8px;font-size:11px;" />
+          <button class="primary" onclick="applyCamSource()">연결</button>
+        </div>
+        <div class="hint" id="cam-status">연결 상태 확인 중...</div>
+      </div>
+
       <div style="display:flex;flex-direction:column;gap:6px;">
         <strong style="font-size:12px;">ROI 영역 클릭 지정</strong>
         <div style="display:flex;gap:6px;">
@@ -535,7 +681,7 @@ def index() -> str:
   </div>
 
   <script>
-    const W = {FRAME_WIDTH}, H = {FRAME_HEIGHT};
+    let W = {FRAME_WIDTH}, H = {FRAME_HEIGHT};
     let mode = null;
     let pts = [];
     let tunedInit = false;
@@ -646,6 +792,21 @@ def index() -> str:
       pushTuning();
     }}
 
+    async function applyCamSource() {{
+      const src = document.getElementById('cam-source').value.trim() || '0';
+      document.getElementById('cam-status').textContent = `연결 요청 중: ${{src}}`;
+      await fetch('/api/config', {{
+        method: 'POST',
+        headers: {{ 'Content-Type': 'application/json' }},
+        body: JSON.stringify({{ camera_source: src }})
+      }});
+    }}
+
+    async function useUsbCam() {{
+      document.getElementById('cam-source').value = '0';
+      await applyCamSource();
+    }}
+
     async function poll() {{
       try {{
         const res = await fetch('/api/status');
@@ -654,8 +815,20 @@ def index() -> str:
         document.getElementById('m-act').textContent = d.activity_score;
         document.getElementById('m-flow').textContent = d.filter_flow_score;
         document.getElementById('m-fstat').textContent = d.filter_status;
+        if (d.resolution && d.resolution.includes('x')) {{
+          const [rw, rh] = d.resolution.split('x').map(Number);
+          if (rw > 0 && rh > 0 && (rw !== W || rh !== H)) {{
+            W = rw; H = rh;
+            document.getElementById('roi-overlay').setAttribute('viewBox', `0 0 ${{W}} ${{H}}`);
+          }}
+        }}
+        const statusParts = [d.camera_status || 'UNKNOWN', d.resolution || '-'];
+        if (d.camera_error) statusParts.push(d.camera_error);
+        document.getElementById('cam-status').textContent = statusParts.join(' · ');
+        document.getElementById('btn-usb-cam').classList.toggle('active', String(d.camera_source ?? '') === '0');
         if (d.dataset_count !== undefined) document.getElementById('ds-count').textContent = d.dataset_count;
         if (!tunedInit && d.config) {{
+          document.getElementById('cam-source').value = d.config.camera_source ?? '0';
           document.getElementById('s_min').value = d.config.hsv_s_min;
           document.getElementById('v_min').value = d.config.hsv_v_min;
           document.getElementById('lab_a_min').value = d.config.lab_a_min ?? 142;
@@ -680,6 +853,7 @@ def index() -> str:
     }}
 
     window.addEventListener('keydown', (e) => {{
+      if (e.target && (e.target.tagName === 'INPUT' || e.target.tagName === 'TEXTAREA')) return;
       if (e.key.toLowerCase() === 's' && !e.repeat) {{
         e.preventDefault();
         captureSample();
