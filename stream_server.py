@@ -4,7 +4,10 @@ import threading
 import time
 from pathlib import Path
 
-os.environ.setdefault("OPENCV_FFMPEG_CAPTURE_OPTIONS", "rtsp_transport;tcp")
+os.environ.setdefault(
+    "OPENCV_FFMPEG_CAPTURE_OPTIONS",
+    "rtsp_transport;tcp|fflags;nobuffer|flags;low_delay",
+)
 
 import cv2
 import numpy as np
@@ -101,6 +104,11 @@ class VisionMonitor:
         self.raw_frame: np.ndarray | None = None
         self.latest_jpeg: bytes | None = None
         self.latest_yolo_lines: list[str] = []
+        self.latest_boxes: list[tuple[int, int, int, int, float]] = []
+        self.latest_boxes_use_yolo: bool = True
+        self.latest_red_mask: np.ndarray | None = None
+        self.infer_ms: float = 0.0
+        self.stream_fps: float = 0.0
         self.fps = 0.0
         self.running = True
 
@@ -117,6 +125,7 @@ class VisionMonitor:
             "filter_flow_score": 0.0,
             "filter_status": "INIT",
             "fps": 0.0,
+            "infer_ms": 0.0,
             "resolution": f"{FRAME_WIDTH}x{FRAME_HEIGHT}",
             "camera_source": initial_source,
             "camera_status": self.camera_status,
@@ -127,10 +136,10 @@ class VisionMonitor:
         self.kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
         self.tophat_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (27, 27))
         self.yolo_model = YOLO(str(MODEL_DIR), task="detect") if MODEL_DIR.exists() else None
-        self.frame_idx = 0
-        self.cached_yolo_boxes = []
-        self.thread = threading.Thread(target=self._loop, daemon=True)
+        self.thread = threading.Thread(target=self._capture_loop, daemon=True)
+        self.detect_thread = threading.Thread(target=self._detect_loop, daemon=True)
         self.thread.start()
+        self.detect_thread.start()
 
     def _open_source(self, source: str) -> tuple[cv2.VideoCapture | None, str]:
         cap: cv2.VideoCapture | None = None
@@ -181,71 +190,111 @@ class VisionMonitor:
             self.mask_cache_key = key
         return self.tank_mask
 
-    def _analyze_and_draw(self, frame: np.ndarray) -> np.ndarray:
+    def _detect_loop(self) -> None:
+        while self.running:
+            with self.lock:
+                frame = None if self.raw_frame is None else self.raw_frame.copy()
+            if frame is None:
+                time.sleep(0.1)
+                continue
+
+            h, w = frame.shape[:2]
+            cfg = dict(self.cfg)
+            mask_roi = self._get_tank_mask(h, w)
+            use_yolo = (cfg.get("detector_mode", "yolo") == "yolo") and (self.yolo_model is not None)
+            t0 = time.perf_counter()
+
+            try:
+                if use_yolo:
+                    conf_th = float(cfg.get("yolo_conf", 0.35))
+                    preds = self.yolo_model.predict(frame, imgsz=1024, conf=conf_th, verbose=False)
+                    poly_np = (
+                        np.array(cfg["tank_polygon"], dtype=np.int32)
+                        if len(cfg["tank_polygon"]) >= 3
+                        else None
+                    )
+                    shrimp_boxes: list[tuple[int, int, int, int, float]] = []
+                    if preds and preds[0].boxes is not None:
+                        for box in preds[0].boxes:
+                            x1, y1, x2, y2 = [int(v) for v in box.xyxy[0].tolist()]
+                            conf = float(box.conf[0].item())
+                            cx, cy = (x1 + x2) // 2, (y1 + y2) // 2
+                            if poly_np is not None and cv2.pointPolygonTest(poly_np, (cx, cy), False) < 0:
+                                continue
+                            shrimp_boxes.append((x1, y1, max(1, x2 - x1), max(1, y2 - y1), conf))
+                    red_mask = None
+                else:
+                    # 1. 체리새우 탐지 (HSV + CIE LAB a-채널 Red-Green 대립축 결합 + ROI Mask)
+                    hsv = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
+                    s_min = int(cfg["hsv_s_min"])
+                    v_min = int(cfg["hsv_v_min"])
+                    red1 = cv2.inRange(hsv, (0, s_min, v_min), (14, 255, 255))
+                    red2 = cv2.inRange(hsv, (162, s_min, v_min), (180, 255, 255))
+                    hsv_red = cv2.bitwise_or(red1, red2)
+
+                    lab = cv2.cvtColor(frame, cv2.COLOR_BGR2LAB)
+                    _, a_ch, _ = cv2.split(lab)
+                    lab_a_min = int(cfg.get("lab_a_min", 142))
+                    _, lab_red = cv2.threshold(a_ch, lab_a_min, 255, cv2.THRESH_BINARY)
+
+                    # 국소 배경 대비(Top-Hat): 주변 수초/돌보다 붉게 튀어나온 작은 개체(발색 빠진 새우) 추출
+                    a_tophat = cv2.morphologyEx(a_ch, cv2.MORPH_TOPHAT, self.tophat_kernel)
+                    top_hat_min = int(cfg.get("top_hat_min", 18))
+                    _, tophat_red = cv2.threshold(a_tophat, top_hat_min, 255, cv2.THRESH_BINARY)
+                    # 완전히 어두운 바닥 그림자(V < 35) 노이즈는 제외
+                    _, v_valid = cv2.threshold(hsv[:, :, 2], 35, 255, cv2.THRESH_BINARY)
+                    tophat_red = cv2.bitwise_and(tophat_red, v_valid)
+
+                    # HSV + 전역 LAB + 국소 Top-Hat 통합
+                    red_mask = cv2.bitwise_or(hsv_red, lab_red)
+                    red_mask = cv2.bitwise_or(red_mask, tophat_red)
+                    red_mask = cv2.bitwise_and(red_mask, mask_roi)
+                    red_mask = cv2.morphologyEx(red_mask, cv2.MORPH_OPEN, self.kernel, iterations=1)
+                    red_mask = cv2.morphologyEx(red_mask, cv2.MORPH_CLOSE, self.kernel, iterations=2)
+
+                    contours, _ = cv2.findContours(red_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+                    min_area = int(cfg["min_area"])
+                    max_area = int(cfg["max_area"])
+
+                    shrimp_boxes = []
+                    for cnt in contours:
+                        area = cv2.contourArea(cnt)
+                        if min_area <= area <= max_area:
+                            x, y, bw, bh = cv2.boundingRect(cnt)
+                            shrimp_boxes.append((x, y, bw, bh, area))
+
+                yolo_lines = []
+                for (x, y, bw, bh, _) in shrimp_boxes:
+                    cx = (x + bw / 2.0) / w
+                    cy = (y + bh / 2.0) / h
+                    nw = bw / w
+                    nh = bh / h
+                    yolo_lines.append(f"0 {cx:.6f} {cy:.6f} {nw:.6f} {nh:.6f}")
+
+                elapsed_ms = (time.perf_counter() - t0) * 1000.0
+                with self.lock:
+                    self.latest_boxes = shrimp_boxes
+                    self.latest_boxes_use_yolo = use_yolo
+                    self.latest_red_mask = red_mask
+                    self.latest_yolo_lines = yolo_lines
+                    self.infer_ms = elapsed_ms
+            except Exception as exc:
+                print(f"[detect_loop] error: {exc}", flush=True)
+
+            time.sleep(0.05)
+
+    def _render_frame(self, frame: np.ndarray) -> np.ndarray:
         h, w = frame.shape[:2]
         cfg = self.cfg
         mask_roi = self._get_tank_mask(h, w)
 
-        self.frame_idx += 1
-        use_yolo = (cfg.get("detector_mode", "yolo") == "yolo") and (self.yolo_model is not None)
-        if use_yolo:
-            if self.frame_idx % 3 == 1 or not self.cached_yolo_boxes:
-                conf_th = float(cfg.get("yolo_conf", 0.35))
-                preds = self.yolo_model.predict(frame, imgsz=1024, conf=conf_th, verbose=False)
-                poly_np = np.array(cfg["tank_polygon"], dtype=np.int32) if len(cfg["tank_polygon"]) >= 3 else None
-                new_boxes = []
-                if preds and preds[0].boxes is not None:
-                    for box in preds[0].boxes:
-                        x1, y1, x2, y2 = [int(v) for v in box.xyxy[0].tolist()]
-                        conf = float(box.conf[0].item())
-                        cx, cy = (x1 + x2) // 2, (y1 + y2) // 2
-                        if poly_np is not None and cv2.pointPolygonTest(poly_np, (cx, cy), False) < 0:
-                            continue
-                        new_boxes.append((x1, y1, max(1, x2 - x1), max(1, y2 - y1), conf))
-                self.cached_yolo_boxes = new_boxes
-            red_mask = np.zeros((h, w), dtype=np.uint8)
-            shrimp_boxes = self.cached_yolo_boxes
-        else:
-                # 1. 체리새우 탐지 (HSV + CIE LAB a-채널 Red-Green 대립축 결합 + ROI Mask)
-            hsv = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
-            s_min = int(cfg["hsv_s_min"])
-            v_min = int(cfg["hsv_v_min"])
-            red1 = cv2.inRange(hsv, (0, s_min, v_min), (14, 255, 255))
-            red2 = cv2.inRange(hsv, (162, s_min, v_min), (180, 255, 255))
-            hsv_red = cv2.bitwise_or(red1, red2)
+        with self.lock:
+            shrimp_boxes = list(self.latest_boxes)
+            use_yolo = self.latest_boxes_use_yolo
+            red_mask = self.latest_red_mask
+            infer_ms = self.infer_ms
 
-            lab = cv2.cvtColor(frame, cv2.COLOR_BGR2LAB)
-            _, a_ch, _ = cv2.split(lab)
-            lab_a_min = int(cfg.get("lab_a_min", 142))
-            _, lab_red = cv2.threshold(a_ch, lab_a_min, 255, cv2.THRESH_BINARY)
-
-            # 국소 배경 대비(Top-Hat): 주변 수초/돌보다 붉게 튀어나온 작은 개체(발색 빠진 새우) 추출
-            a_tophat = cv2.morphologyEx(a_ch, cv2.MORPH_TOPHAT, self.tophat_kernel)
-            top_hat_min = int(cfg.get("top_hat_min", 18))
-            _, tophat_red = cv2.threshold(a_tophat, top_hat_min, 255, cv2.THRESH_BINARY)
-            # 완전히 어두운 바닥 그림자(V < 35) 노이즈는 제외
-            _, v_valid = cv2.threshold(hsv[:, :, 2], 35, 255, cv2.THRESH_BINARY)
-            tophat_red = cv2.bitwise_and(tophat_red, v_valid)
-
-            # HSV + 전역 LAB + 국소 Top-Hat 통합
-            red_mask = cv2.bitwise_or(hsv_red, lab_red)
-            red_mask = cv2.bitwise_or(red_mask, tophat_red)
-            red_mask = cv2.bitwise_and(red_mask, mask_roi)
-            red_mask = cv2.morphologyEx(red_mask, cv2.MORPH_OPEN, self.kernel, iterations=1)
-            red_mask = cv2.morphologyEx(red_mask, cv2.MORPH_CLOSE, self.kernel, iterations=2)
-
-            contours, _ = cv2.findContours(red_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-            min_area = int(cfg["min_area"])
-            max_area = int(cfg["max_area"])
-
-            shrimp_boxes = []
-            for cnt in contours:
-                area = cv2.contourArea(cnt)
-                if min_area <= area <= max_area:
-                    x, y, bw, bh = cv2.boundingRect(cnt)
-                    shrimp_boxes.append((x, y, bw, bh, area))
-
-        # 2. 어항 내부 활동량 계산 (프레임 차분 기반)
+        # 1. 어항 내부 활동량 계산 (프레임 차분 기반)
         gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
         tank_gray = cv2.bitwise_and(gray, mask_roi)
         if self.prev_tank_gray is not None and self.prev_tank_gray.shape == tank_gray.shape:
@@ -256,7 +305,7 @@ class VisionMonitor:
             self.activity_ema = 0.85 * self.activity_ema + 0.15 * min(100.0, motion_ratio * 2.5)
         self.prev_tank_gray = tank_gray
 
-        # 3. 여과기 출수구 유동량 계산
+        # 2. 여과기 출수구 유동량 계산
         fx1, fy1, fx2, fy2 = [int(v) for v in cfg["filter_box"]]
         fx1, fx2 = max(0, min(w - 1, min(fx1, fx2))), max(1, min(w, max(fx1, fx2)))
         fy1, fy2 = max(0, min(h - 1, min(fy1, fy2))), max(1, min(h, max(fy1, fy2)))
@@ -279,75 +328,72 @@ class VisionMonitor:
             filter_status = "NORMAL"
             filter_color = (50, 220, 120)
 
-        # 4. 시각화 오버레이
-        if cfg.get("show_mask", False):
+        # 3. 시각화 오버레이 (해상도 비례 스케일링)
+        s = max(0.45, min(1.0, w / 2048.0))
+        thick = max(1, int(round(3 * s)))
+        font_thick = max(1, int(round(2 * s)))
+
+        if cfg.get("show_mask", False) and red_mask is not None and red_mask.shape[:2] == (h, w):
             out = cv2.cvtColor(red_mask, cv2.COLOR_GRAY2BGR)
         else:
             out = frame.copy()
+
         poly = cfg["tank_polygon"]
         if len(poly) >= 3:
             pts = np.array(poly, dtype=np.int32).reshape((-1, 1, 2))
-            cv2.polylines(out, [pts], True, (45, 212, 191), 3)
+            cv2.polylines(out, [pts], True, (45, 212, 191), thick)
 
-        cv2.rectangle(out, (fx1, fy1), (fx2, fy2), filter_color, 3)
+        cv2.rectangle(out, (fx1, fy1), (fx2, fy2), filter_color, thick)
+        filter_label_y = max(int(24 * s) + 4, fy1 - int(10 * s))
         cv2.putText(
             out,
             f"FILTER: {filter_status} ({self.flow_ema:.1f})",
-            (fx1, max(30, fy1 - 12)),
+            (fx1, filter_label_y),
             cv2.FONT_HERSHEY_SIMPLEX,
-            0.9,
+            0.9 * s,
             filter_color,
-            2,
+            font_thick,
             cv2.LINE_AA,
         )
 
         for idx, (x, y, bw, bh, score) in enumerate(shrimp_boxes, start=1):
             bc = (45, 212, 191) if use_yolo else (0, 120, 255)
-            cv2.rectangle(out, (x, y), (x + bw, y + bh), bc, 3)
+            cv2.rectangle(out, (x, y), (x + bw, y + bh), bc, thick)
             cv2.putText(
                 out,
                 f"#{idx} {score:.2f}" if use_yolo else f"#{idx}",
-                (x, max(24, y - 8)),
+                (x, max(int(20 * s) + 2, y - int(6 * s))),
                 cv2.FONT_HERSHEY_SIMPLEX,
-                0.7,
+                0.7 * s,
                 bc,
-                2,
+                font_thick,
                 cv2.LINE_AA,
             )
 
-        cv2.rectangle(out, (16, 16), (690, 118), (13, 17, 23), -1)
+        hud_pad = int(round(12 * s))
+        hud_w = min(w - hud_pad * 2, int(round(740 * s)))
+        hud_h = int(round(108 * s))
+        cv2.rectangle(out, (hud_pad, hud_pad), (hud_pad + hud_w, hud_pad + hud_h), (13, 17, 23), -1)
         cv2.putText(
             out,
-            f"SHRIMP: {len(shrimp_boxes)} | ACTIVITY: {self.activity_ema:.1f} | {self.fps:.1f} FPS",
-            (30, 56),
+            f"SHRIMP: {len(shrimp_boxes)} | ACT: {self.activity_ema:.1f} | {self.fps:.1f} FPS",
+            (hud_pad + int(round(14 * s)), hud_pad + int(round(42 * s))),
             cv2.FONT_HERSHEY_SIMPLEX,
-            0.85,
+            0.85 * s,
             (45, 212, 191),
-            2,
+            font_thick,
             cv2.LINE_AA,
         )
         cv2.putText(
             out,
-            f"FILTER FLOW: {self.flow_ema:.1f} [{filter_status}]",
-            (30, 98),
+            f"FILTER: {self.flow_ema:.1f} [{filter_status}] | AI: {infer_ms:.0f}ms",
+            (hud_pad + int(round(14 * s)), hud_pad + int(round(84 * s))),
             cv2.FONT_HERSHEY_SIMPLEX,
-            0.8,
+            0.8 * s,
             filter_color,
-            2,
+            font_thick,
             cv2.LINE_AA,
         )
-
-        yolo_lines = []
-        for (x, y, bw, bh, _) in shrimp_boxes:
-            cx = (x + bw / 2.0) / w
-            cy = (y + bh / 2.0) / h
-            nw = bw / w
-            nh = bh / h
-            yolo_lines.append(f"0 {cx:.6f} {cy:.6f} {nw:.6f} {nh:.6f}")
-
-        with self.lock:
-            self.raw_frame = frame.copy()
-            self.latest_yolo_lines = yolo_lines
 
         self.metrics = {
             "shrimp_count": len(shrimp_boxes),
@@ -355,6 +401,7 @@ class VisionMonitor:
             "filter_flow_score": round(self.flow_ema, 2),
             "filter_status": filter_status,
             "fps": round(self.fps, 1),
+            "infer_ms": round(infer_ms, 1),
             "resolution": f"{w}x{h}",
             "camera_source": self.active_source,
             "camera_status": self.camera_status,
@@ -363,8 +410,10 @@ class VisionMonitor:
         }
         return out
 
-    def _loop(self) -> None:
+    def _capture_loop(self) -> None:
         prev_t = time.time()
+        last_render_t = 0.0
+        render_interval = 1.0 / 15.0
         count = 0
         fail_count = 0
         encode_params = [int(cv2.IMWRITE_JPEG_QUALITY), 80]
@@ -388,9 +437,14 @@ class VisionMonitor:
                 self.prev_tank_gray = None
                 self.prev_filter_gray = None
                 self.mask_cache_key = ""
-                self.cached_yolo_boxes = []
+                with self.lock:
+                    self.raw_frame = None
+                    self.latest_boxes = []
+                    self.latest_red_mask = None
+                    self.latest_yolo_lines = []
                 fail_count = 0
                 prev_t = time.time()
+                last_render_t = 0.0
                 count = 0
                 if cap is not None:
                     self.camera_status = "CONNECTED"
@@ -438,21 +492,29 @@ class VisionMonitor:
                     with self.cap_lock:
                         if self.pending_source is None and self.active_source:
                             self.pending_source = self.active_source
-                time.sleep(1.5)
+                time.sleep(0.2)
                 continue
 
             fail_count = 0
             self.camera_status = "CONNECTED"
             self.camera_error = ""
 
-            count += 1
+            with self.lock:
+                self.raw_frame = img
+
             now = time.time()
+            if now - last_render_t < render_interval:
+                continue
+            last_render_t = now
+
+            count += 1
             if now - prev_t >= 1.0:
                 self.fps = count / (now - prev_t)
+                self.stream_fps = self.fps
                 count = 0
                 prev_t = now
 
-            annotated = self._analyze_and_draw(img)
+            annotated = self._render_frame(img)
             ah, aw = annotated.shape[:2]
             stream_h = max(1, int(ah * STREAM_WIDTH / max(1, aw)))
             stream_img = cv2.resize(
@@ -488,6 +550,7 @@ class VisionMonitor:
     def release(self) -> None:
         self.running = False
         self.thread.join(timeout=1.5)
+        self.detect_thread.join(timeout=1.5)
         if self.cap is not None:
             self.cap.release()
             self.cap = None
