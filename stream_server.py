@@ -1,15 +1,23 @@
+import base64
 import json
 import os
+import ssl
 import threading
 import time
+import urllib.parse
+import urllib.request
 from pathlib import Path
 
+os.environ.setdefault("OMP_NUM_THREADS", "2")
+os.environ.setdefault("OPENBLAS_NUM_THREADS", "2")
+os.environ.setdefault("MKL_NUM_THREADS", "2")
 os.environ.setdefault(
     "OPENCV_FFMPEG_CAPTURE_OPTIONS",
     "rtsp_transport;tcp|fflags;nobuffer|flags;low_delay",
 )
 
 import cv2
+cv2.setNumThreads(2)
 import numpy as np
 from fastapi import FastAPI
 from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
@@ -49,6 +57,7 @@ DEFAULT_CONFIG = {
     "show_mask": False,
     "detector_mode": "yolo",
     "yolo_conf": 0.35,
+    "infer_interval": 1.5,
     "max_area": 4500,
     "flow_warn_threshold": 4.0,
     "camera_source": str(DEVICE_INDEX),
@@ -84,7 +93,93 @@ class ConfigUpdate(BaseModel):
     show_mask: bool | None = None
     detector_mode: str | None = None
     yolo_conf: float | None = None
+    infer_interval: float | None = None
     camera_source: str | None = None
+
+
+class HttpMjpegCapture:
+    """Zero-buffer HTTP/HTTPS MJPEG reader that always keeps only the latest complete JPEG."""
+
+    def __init__(self, url: str, timeout: float = 5.0) -> None:
+        self.url = url
+        self.timeout = timeout
+        self.resp = None
+        self.buf = bytearray()
+        self.opened = False
+        self._open()
+
+    def _open(self) -> None:
+        parsed = urllib.parse.urlsplit(self.url)
+        clean_url = self.url
+        headers: dict[str, str] = {}
+        if parsed.username is not None:
+            user = urllib.parse.unquote(parsed.username)
+            pwd = urllib.parse.unquote(parsed.password or "")
+            token = base64.b64encode(f"{user}:{pwd}".encode("utf-8")).decode("ascii")
+            headers["Authorization"] = f"Basic {token}"
+            netloc = parsed.hostname or ""
+            if parsed.port:
+                netloc = f"{netloc}:{parsed.port}"
+            clean_url = urllib.parse.urlunsplit(
+                (parsed.scheme, netloc, parsed.path, parsed.query, parsed.fragment)
+            )
+        req = urllib.request.Request(clean_url, headers=headers)
+        ctx = None
+        if parsed.scheme.lower() == "https":
+            ctx = ssl.create_default_context()
+            ctx.check_hostname = False
+            ctx.verify_mode = ssl.CERT_NONE
+        self.resp = urllib.request.urlopen(req, timeout=self.timeout, context=ctx)
+        self.opened = True
+
+    def isOpened(self) -> bool:
+        return self.opened and self.resp is not None
+
+    def read(self) -> tuple[bool, np.ndarray | None]:
+        if not self.isOpened():
+            return False, None
+        deadline = time.monotonic() + self.timeout
+        try:
+            while time.monotonic() < deadline:
+                chunk = self.resp.read(16384)
+                if not chunk:
+                    return False, None
+                self.buf.extend(chunk)
+                if len(self.buf) > 4 * 1024 * 1024:
+                    # Drop stale bytes if stream is malformed
+                    del self.buf[:-262144]
+
+                last_jpeg: bytes | None = None
+                while True:
+                    start = self.buf.find(b"\xff\xd8")
+                    if start == -1:
+                        break
+                    end = self.buf.find(b"\xff\xd9", start + 2)
+                    if end == -1:
+                        if start > 0:
+                            del self.buf[:start]
+                        break
+                    last_jpeg = bytes(self.buf[start : end + 2])
+                    del self.buf[: end + 2]
+
+                if last_jpeg is not None:
+                    arr = np.frombuffer(last_jpeg, dtype=np.uint8)
+                    img = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+                    if img is not None:
+                        return True, img
+            return False, None
+        except Exception:
+            return False, None
+
+    def release(self) -> None:
+        self.opened = False
+        if self.resp is not None:
+            try:
+                self.resp.close()
+            except Exception:
+                pass
+            self.resp = None
+        self.buf.clear()
 
 
 class VisionMonitor:
@@ -94,13 +189,15 @@ class VisionMonitor:
         initial_source = str(self.cfg.get("camera_source", default_src)).strip() or str(DEVICE_INDEX)
 
         self.cap_lock = threading.Lock()
-        self.cap: cv2.VideoCapture | None = None
+        self.cap: cv2.VideoCapture | HttpMjpegCapture | None = None
         self.active_source = ""
         self.pending_source: str | None = initial_source
         self.camera_status = "CONNECTING"
         self.camera_error = ""
 
         self.lock = threading.Lock()
+        self.jpeg_cond = threading.Condition()
+        self.jpeg_seq: int = 0
         self.raw_frame: np.ndarray | None = None
         self.latest_jpeg: bytes | None = None
         self.latest_yolo_lines: list[str] = []
@@ -141,8 +238,8 @@ class VisionMonitor:
         self.thread.start()
         self.detect_thread.start()
 
-    def _open_source(self, source: str) -> tuple[cv2.VideoCapture | None, str]:
-        cap: cv2.VideoCapture | None = None
+    def _open_source(self, source: str) -> tuple[cv2.VideoCapture | HttpMjpegCapture | None, str]:
+        cap: cv2.VideoCapture | HttpMjpegCapture | None = None
         try:
             if source.isdigit():
                 cap = cv2.VideoCapture(int(source), cv2.CAP_V4L2)
@@ -151,6 +248,8 @@ class VisionMonitor:
                 cap.set(cv2.CAP_PROP_FRAME_HEIGHT, FRAME_HEIGHT)
                 cap.set(cv2.CAP_PROP_FPS, TARGET_FPS)
                 cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+            elif source.lower().startswith(("http://", "https://")):
+                cap = HttpMjpegCapture(source, timeout=5.0)
             else:
                 cap = cv2.VideoCapture(source, cv2.CAP_FFMPEG)
                 cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
@@ -281,7 +380,12 @@ class VisionMonitor:
             except Exception as exc:
                 print(f"[detect_loop] error: {exc}", flush=True)
 
-            time.sleep(0.05)
+            interval = max(0.2, float(self.cfg.get("infer_interval", 1.5)))
+            slept = 0.0
+            while self.running and slept < interval:
+                step = min(0.1, interval - slept)
+                time.sleep(step)
+                slept += step
 
     def _render_frame(self, frame: np.ndarray) -> np.ndarray:
         h, w = frame.shape[:2]
@@ -413,10 +517,10 @@ class VisionMonitor:
     def _capture_loop(self) -> None:
         prev_t = time.time()
         last_render_t = 0.0
-        render_interval = 1.0 / 15.0
+        render_interval = 1.0 / 24.0
         count = 0
         fail_count = 0
-        encode_params = [int(cv2.IMWRITE_JPEG_QUALITY), 80]
+        encode_params = [int(cv2.IMWRITE_JPEG_QUALITY), 75]
 
         while self.running:
             target: str | None = None
@@ -484,15 +588,15 @@ class VisionMonitor:
                 self.metrics.update({
                     "camera_source": self.active_source,
                     "camera_status": self.camera_status,
-                    "camera_error": self.camera_error or f"프레임 수신 실패 ({fail_count}/10)",
+                    "camera_error": self.camera_error or f"프레임 수신 실패 ({fail_count}/3)",
                     "updated_at": time.time(),
                 })
-                if fail_count >= 10:
+                if fail_count >= 3:
                     fail_count = 0
                     with self.cap_lock:
                         if self.pending_source is None and self.active_source:
                             self.pending_source = self.active_source
-                time.sleep(0.2)
+                time.sleep(0.3)
                 continue
 
             fail_count = 0
@@ -522,12 +626,21 @@ class VisionMonitor:
             )
             ok_enc, buf = cv2.imencode(".jpg", stream_img, encode_params)
             if ok_enc:
-                with self.lock:
-                    self.latest_jpeg = buf.tobytes()
+                jpg_bytes = buf.tobytes()
+                with self.jpeg_cond:
+                    self.latest_jpeg = jpg_bytes
+                    self.jpeg_seq += 1
+                    self.jpeg_cond.notify_all()
 
     def get_jpeg(self) -> bytes | None:
-        with self.lock:
+        with self.jpeg_cond:
             return self.latest_jpeg
+
+    def wait_next_jpeg(self, last_seq: int, timeout: float = 1.0) -> tuple[int, bytes | None]:
+        with self.jpeg_cond:
+            if self.jpeg_seq == last_seq:
+                self.jpeg_cond.wait(timeout=timeout)
+            return self.jpeg_seq, self.latest_jpeg
 
     def capture_sample(self) -> dict:
         with self.lock:
@@ -549,6 +662,8 @@ class VisionMonitor:
 
     def release(self) -> None:
         self.running = False
+        with self.jpeg_cond:
+            self.jpeg_cond.notify_all()
         self.thread.join(timeout=1.5)
         self.detect_thread.join(timeout=1.5)
         if self.cap is not None:
@@ -614,19 +729,19 @@ def update_config(payload: ConfigUpdate) -> JSONResponse:
 @app.get("/video")
 def video_feed() -> StreamingResponse:
     def generator():
+        last_seq = -1
         while True:
             if monitor is None:
                 time.sleep(0.1)
                 continue
-            jpg = monitor.get_jpeg()
-            if jpg is None:
-                time.sleep(0.03)
+            seq, jpg = monitor.wait_next_jpeg(last_seq, timeout=1.0)
+            if jpg is None or seq == last_seq:
                 continue
+            last_seq = seq
             yield (
                 b"--frame\r\n"
                 b"Content-Type: image/jpeg\r\n\r\n" + jpg + b"\r\n"
             )
-            time.sleep(0.03)
 
     return StreamingResponse(
         generator(),
@@ -712,6 +827,9 @@ def index() -> str:
         </div>
         <label>YOLO 신뢰도: <span id="v-conf">0.35</span>
           <input type="range" id="yolo_conf" min="0.15" max="0.85" step="0.05" value="0.35" oninput="syncSliders()" onchange="pushTuning()" />
+        </label>
+        <label>AI 추론 주기 (초): <span id="v-interval">1.5</span>s
+          <input type="range" id="infer_interval" min="0.3" max="5.0" step="0.1" value="1.5" oninput="syncSliders()" onchange="pushTuning()" />
         </label>
         <strong style="font-size:12px;">색상 필터 튜닝</strong>
         <label>채도 최소 (S min): <span id="v-s">80</span>
@@ -827,6 +945,7 @@ def index() -> str:
       document.getElementById('v-th').textContent = document.getElementById('top_hat_min').value;
       document.getElementById('v-a').textContent = document.getElementById('min_area').value;
       document.getElementById('v-conf').textContent = document.getElementById('yolo_conf').value;
+      document.getElementById('v-interval').textContent = document.getElementById('infer_interval').value;
     }}
 
     async function pushTuning() {{
@@ -842,6 +961,7 @@ def index() -> str:
           show_mask: showMask,
           detector_mode: detectorMode,
           yolo_conf: Number(document.getElementById('yolo_conf').value),
+          infer_interval: Number(document.getElementById('infer_interval').value),
         }})
       }});
     }}
@@ -897,7 +1017,7 @@ def index() -> str:
           document.getElementById('lab_a_min').value = d.config.lab_a_min ?? 142;
           document.getElementById('top_hat_min').value = d.config.top_hat_min ?? 18;
           document.getElementById('min_area').value = d.config.min_area;
-          showMask = Boolean(d.config.show_mask); detectorMode = d.config.detector_mode || 'yolo'; document.getElementById('yolo_conf').value = d.config.yolo_conf ?? 0.35; document.getElementById('btn-mode-yolo').classList.toggle('active', detectorMode==='yolo'); document.getElementById('btn-mode-color').classList.toggle('active', detectorMode==='color');
+          showMask = Boolean(d.config.show_mask); detectorMode = d.config.detector_mode || 'yolo'; document.getElementById('yolo_conf').value = d.config.yolo_conf ?? 0.35; document.getElementById('infer_interval').value = d.config.infer_interval ?? 1.5; document.getElementById('btn-mode-yolo').classList.toggle('active', detectorMode==='yolo'); document.getElementById('btn-mode-color').classList.toggle('active', detectorMode==='color');
           const mBtn = document.getElementById('btn-mask');
           mBtn.classList.toggle('active', showMask);
           mBtn.textContent = '마스크 디버그 보기: ' + (showMask ? 'ON' : 'OFF');
